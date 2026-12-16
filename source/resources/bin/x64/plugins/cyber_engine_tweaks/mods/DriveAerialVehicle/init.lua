@@ -591,16 +591,16 @@ function DAV:Disable()
     if DAV.is_disabled then
         return true
     end
-    if self.core_obj == nil then
+    if DAV.core_obj == nil then
         return false
     end
-    local ev = self.core_obj.event_obj
+    local ev = DAV.core_obj.event_obj
     if ev ~= nil and ev:IsInVehicle() then
         print('[DAV] Disable refused: player is riding the AV')
         return false
     end
     DAV.is_disabled = true
-    local av = self.core_obj.av_obj
+    local av = DAV.core_obj.av_obj
     if av ~= nil then
         if av.entity_id ~= nil then
             -- Immediate reset: despawn releases the vehicle handle and the thruster setup.

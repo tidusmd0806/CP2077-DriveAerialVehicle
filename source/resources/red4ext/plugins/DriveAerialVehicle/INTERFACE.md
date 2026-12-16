@@ -1,23 +1,53 @@
 # DriveAerialVehicle.dll — Native Interface Specification
 
 RED4ext plugin that implements the flight physics core of the *Drive an Aerial Vehicle* (DAV)
-MOD. It registers one native REDscript class, **`FlyAVSystem`**, whose methods are called from
+MOD. It registers the native REDscript classes **`FlyAVSystem`** and **`DAVPhysicsBody`**, called from
 CET Lua (and, in principle, any REDscript caller). The DLL also pushes events **out** to Lua
 through the game's own event dispatch (see [Event bridge](#event-bridge-dll--lua)).
 
 - DLL: `red4ext/plugins/DriveAerialVehicle/DriveAerialVehicle.dll`
-- Registered RTTI class: `FlyAVSystem` (native, parent `IScriptable`)
+- Registered RTTI classes (native): `DAVPhysicsBody` (parent `IScriptable`), `FlyAVSystem` (parent `DAVPhysicsBody`)
 - Callers obtain the singleton via Codeware: `GetSingleton("FlyAVSystem")`
 - Game state: `Running` game state `OnUpdate` drives the DLL frame clock (60 Hz)
 
-### Singleton model (important)
+### Vehicle slots (important)
 
-The DLL holds **one** flight state: one bound vehicle, one flight-control buffer set, one
-threshold monitor, one sound config, one thruster config. Every native ignores the instance it
-was called on (`aContext`), so `FlyAVSystem.new()` a hundred times still shares the same state.
-**One consumer at a time.** The DAV MOD is the intended owner; other MODs that want the DLL
-should ask DAV to stand down first via [`DAV:Disable()`](#davdisable-davenable-interop) (or not
-be installed alongside it). Deploy the DLL exactly once — a second copy fails class registration.
+The DLL keeps up to 16 vehicle slots. Slot 0 is the AV; the rest belong to `DAVPhysicsBody` instances.
+
+```
+IScriptable
+└─ DAVPhysicsBody      physics natives; each instance owns its own slot
+   └─ FlyAVSystem      always slot 0 (shared by every instance) + the flight stack
+```
+
+| Class | Slot | What it gets |
+|---|---|---|
+| `FlyAVSystem` | 0 (AV), shared | Everything in this document (flight model, monitors, sound, thrusters). |
+| `DAVPhysicsBody` | own slot per instance | Binding + physics read/write only (list below). Game physics always stays on. |
+
+Physics natives (on both classes): `SetVehicle`, `GetMass`, `HasGravity`, `EnableGravity`,
+`AddVelocity`, `AddForce`, `ChangeVelocity`, `ChangeForce`, `GetVelocity`, `GetAngularVelocity`,
+`GetForce`, `GetTorque`, `GetPhysicsState`, `UnsetPhysicsState`, `IsOnGround`.
+
+Body slot rules:
+- `SetVehicle(hash)` takes a free slot on first use; returns `0` and logs an error when all 15 are taken.
+- `SetVehicle(0)`, or the instance being garbage-collected, frees the slot.
+- Before `SetVehicle`, getters return defaults (zero / `-1` / `false`).
+- `EnableGravity` is a one-shot write (no per-tick hold, unlike slot 0).
+- The frame clock clears any physics-disable bit on a bound body every frame (e.g. `StreamingHold` 0x20 after spawn), as it does for slot 0.
+- Slots never touch each other, so DAV, Flying Tank and other mods fly at the same time.
+
+```lua
+local body = DAVPhysicsBody.new()
+body:SetVehicle(entity:GetEntityID().hash)
+body:ChangeVelocity(Vector3.new(0, 0, 5), Vector3.new(0, 0, 0), 1)
+-- ...
+body:SetVehicle(0) -- free the slot
+```
+
+Deploy the DLL exactly once; a second copy fails class registration. `FlyTankSystem` (the old
+`FlyingTank.dll`) is gone: Flying Tank uses `DAVPhysicsBody`, and refuses to start if the old DLL is
+still installed.
 
 ---
 
@@ -29,7 +59,7 @@ be installed alongside it). Deploy the DLL exactly once — a second copy fails 
 | Types across the boundary | Simple types only: `Float`, `Int32`, `Uint32`, `Uint64`, `Bool`, `String`, `Vector3`, `Vector4`. **ref types (`IScriptable`, handles, `ScriptRef`) cannot cross the CET boundary at all** — never add one. |
 | Vehicle binding | All vehicle-bound functions act on the vehicle bound by [`SetVehicle`](#setvehicle). If nothing is bound they are no-ops. |
 | Threading (in) | Natives are called on the **game thread** (CET Lua). They write lock-free atomics / double-buffered slots consumed by the physics thread. |
-| Threading (hook) | The DLL hooks three game physics functions that run on the **physics thread**; flight control is applied there. Never call game script APIs from them. |
+| Threading (hook) | The DLL hooks game physics functions that run on the **physics thread** (one required, two optional that patch 2.51 inlined away; see the plugin log); flight control is applied there. Never call game script APIs from them. |
 | Vehicle handle lifetime | The DLL holds a `Handle<vehicle::BaseObject>`. Lua must release it with `SetVehicle(0)` on despawn and on CET shutdown. All reads of the vehicle body are SEH-guarded (`VehicleBodyAlive()`). |
 | Raycast safety | Synchronous ground raycasts are issued **only while physics is actively stepping** (`g_phys_alive`). Querying a physics scene during world teardown deadlocks the game. |
 | Numbers from Lua | `entity:GetEntityID().hash` is a cdata uint64 — wrap with `tonumber()` before passing. |
@@ -312,25 +342,26 @@ local orientations directly.
 
 ## `DAV:Disable()` / `DAV:Enable()` (interop)
 
-Because the DLL is a singleton, the DAV MOD exposes a runtime hand-over switch so another MOD
-can take the DLL (and the sky) for itself. Every CET mod runs in its own Lua VM, so the API is
+The AV slot is a singleton, so the DAV MOD exposes a runtime hand-over switch so another MOD
+can take the AV slot (and the sky) for itself. Mods that only need physics should use
+`DAVPhysicsBody` instead; Flying Tank does. Every CET mod runs in its own Lua VM, so the API is
 published on CET's shared mod table (`GetMod`):
 
 ```lua
 -- from any other mod's Lua:
 local dav = GetMod("DriveAerialVehicle")
 if dav ~= nil and dav.Disable ~= nil then
-    local ok = dav.Disable()   -- false = refused (player is riding the AV)
+    local ok = dav:Disable()   -- false = refused (player is riding the AV)
     -- ... use the FlyAVSystem DLL exclusively ...
-    dav.Enable()               -- give control back; summoning works again
+    dav:Enable()               -- give control back; summoning works again
 end
 ```
 
 | Entry | Behavior |
 |---|---|
-| `dav.Disable()` (= `DAV:Disable()`) | Refused (`false`) while the player is riding the AV. Otherwise: despawns the AV immediately, releases the DLL vehicle handle, thruster setup, threshold monitor and landing VFX, and blocks every summon path (`AV:Spawn` returns `false`). Idempotent. |
-| `dav.Enable()` (= `DAV:Enable()`) | Clears the disabled flag; summoning and normal DAV behavior are restored. Idempotent. |
-| `dav.is_disabled()` | Current flag (also `DAV.is_disabled` inside DAV itself). |
+| `dav:Disable()` | Refused (`false`) while the player is riding the AV. Otherwise: despawns the AV immediately, releases the DLL vehicle handle, thruster setup, threshold monitor and landing VFX, and blocks every summon path (`AV:Spawn` returns `false`). Idempotent. |
+| `dav:Enable()` | Clears the disabled flag; summoning and normal DAV behavior are restored. Idempotent. |
+| `dav.is_disabled` | Current flag (also `DAV.is_disabled` inside DAV itself). |
 
 State is runtime-only: it is **not** persisted across sessions, and it does not unload the DLL —
 the DLL keeps running its frame clock (idle, with nothing bound).
@@ -381,7 +412,7 @@ Rules:
    kills the frame clock).
 5. On `OnExit` the DLL drops the vehicle handle, entity hash and monitor mask
    (`g_shutting_down`). Lua's `onShutdown` also calls `SetVehicle(0)` (CET-reload insurance).
-6. Physics-thread code (the three hooks) touches only atomics / double-buffered slots — never the
+6. Physics-thread code (the hooks) touches only atomics / double-buffered slots — never the
    script VM.
 
 ---
