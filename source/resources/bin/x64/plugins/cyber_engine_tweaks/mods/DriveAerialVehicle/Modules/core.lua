@@ -4,6 +4,12 @@ local Core = {}
 Core.__index = Core
 local Utils = require("Etc/utils.lua")
 
+-- Compare by hash: CET may not resolve TweakXL record names to strings.
+local function IsSameRecord(record_id, name)
+    local id = TweakDBID.new(name)
+    return record_id.hash == id.hash and record_id.length == id.length
+end
+
 --- Constructor
 ---@return table
 function Core:New()
@@ -432,22 +438,12 @@ function Core:SetSummonTrigger()
         end
         local record_id = this:GetActivePlayerVehicle(vehicle_type).recordID
         local prev_model_index = DAV.model_index
-
-        local av_record_name = string.gsub(record_id.value, "_dummy", "")
-        local new_record_id = TweakDBID.new(av_record_name)
-        for index, record in ipairs(self.event_obj.ui_obj.av_record_list) do
-            if record.hash == new_record_id.hash then
-                self.log_obj:Record(LogLevel.Trace, "Purchased AV call detected")
-                -- Info-level breadcrumb: the summon override fired and matched an AV record.
-                self.log_obj:Record(LogLevel.Info, "Summon trigger matched AV record")
-                for key, value in ipairs(self.av_obj.all_models) do
-                    if value.tweakdb_id == record.value then
-                        DAV.model_index = key
-                        DAV.model_type_index = DAV.user_setting_table.garage_info_list[key].type_index
-                        self.av_obj:Init()
-                        break
-                    end
-                end
+        for key, model in ipairs(self.av_obj.all_models) do
+            if IsSameRecord(record_id, model.tweakdb_id .. "_dummy") then
+                self.log_obj:Record(LogLevel.Info, "Summon trigger matched AV record: " .. model.tweakdb_id)
+                DAV.model_index = key
+                DAV.model_type_index = DAV.user_setting_table.garage_info_list[key].type_index
+                self.av_obj:Init()
                 if self.event_obj:IsNotSpawned() then
                     self.event_obj:CallVehicle()
                 elseif self.event_obj:IsWaiting() then
@@ -719,13 +715,10 @@ function Core:UpdateGarageInfo(is_force_update)
     end
 
     for _, purchased_vehicle in ipairs(list) do
-        if string.match(purchased_vehicle.recordID.value, "_dummy") then
-            local purchased_vehicle_name = string.gsub(purchased_vehicle.recordID.value, "_dummy", "")
-            for index, garage_info in ipairs(DAV.user_setting_table.garage_info_list) do
-                if garage_info.name == purchased_vehicle_name then
-                    DAV.user_setting_table.garage_info_list[index].is_purchased = true
-                    break
-                end
+        for _, garage_info in ipairs(DAV.user_setting_table.garage_info_list) do
+            if IsSameRecord(purchased_vehicle.recordID, garage_info.name .. "_dummy") then
+                garage_info.is_purchased = true
+                break
             end
         end
     end
